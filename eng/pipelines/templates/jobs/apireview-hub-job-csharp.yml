@@ -1,0 +1,75 @@
+# .NET job wrapper for API Review Hub requests. This file owns .NET-specific
+# setup and delegates shared job boilerplate to the base API Review Hub job.
+parameters:
+  - name: poolName
+    type: string
+    default: "azsdk-pool"
+  - name: imageOverride
+    type: string
+    default: "ubuntu-24.04"
+  - name: repositoryOwner
+    type: string
+    default: "Azure"
+  - name: dotnetVersion
+    type: string
+    default: "10.0.103"
+  - name: genApiVersion
+    type: string
+    default: "5.0.0-beta.19552.1"
+  - name: steps
+    type: stepList
+    default: []
+
+jobs:
+  - template: /eng/common/pipelines/templates/jobs/apireview-hub-job-base.yml
+    parameters:
+      jobName: CreateDotNetApiReviewArtifacts
+      displayName: "Create .NET API review artifacts"
+      poolName: ${{ parameters.poolName }}
+      imageOverride: ${{ parameters.imageOverride }}
+      sourceRepositoryFullName: ${{ format('{0}/azure-sdk-for-net', parameters.repositoryOwner) }}
+      sourceCheckoutDir: $(Pipeline.Workspace)/apireview/source
+      variables:
+        - name: ApiReviewGenApiVersion
+          value: ${{ parameters.genApiVersion }}
+        - name: NUGET_PACKAGES
+          value: $(Pipeline.Workspace)/apireview/tooling/packages
+      setupSteps:
+        - task: UseDotNet@2
+          displayName: "Use .NET SDK ${{ parameters.dotnetVersion }}"
+          inputs:
+            packageType: sdk
+            version: ${{ parameters.dotnetVersion }}
+
+        - pwsh: |
+            $ErrorActionPreference = 'Stop'
+
+            $toolingDir = '$(ApiReviewToolingDir)'
+            $installerProject = Join-Path $toolingDir 'genapi-installer.csproj'
+            New-Item -ItemType Directory -Force -Path $toolingDir | Out-Null
+            Set-Location $toolingDir
+
+            @"
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net8.0</TargetFramework>
+              </PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="Microsoft.DotNet.GenAPI" Version="$(ApiReviewGenApiVersion)" />
+              </ItemGroup>
+            </Project>
+            "@ | Set-Content -Path $installerProject -Encoding utf8
+
+            dotnet restore $installerProject `
+              --packages '$(NUGET_PACKAGES)' `
+              --source 'https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-net/nuget/v3/index.json'
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Microsoft.DotNet.GenAPI $(ApiReviewGenApiVersion)."
+            }
+
+            $genApiPath = Join-Path '$(NUGET_PACKAGES)' "microsoft.dotnet.genapi/$(ApiReviewGenApiVersion)/tools/netcoreapp2.1/Microsoft.DotNet.GenAPI.dll"
+            if (!(Test-Path -Path $genApiPath -PathType Leaf)) {
+              throw "Microsoft.DotNet.GenAPI was not installed at $genApiPath."
+            }
+          displayName: "Install Microsoft.DotNet.GenAPI"
+      steps: ${{ parameters.steps }}
