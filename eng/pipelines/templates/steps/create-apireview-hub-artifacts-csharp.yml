@@ -1,0 +1,117 @@
+# Generate one .NET API review artifact bundle for one ref. This template
+# supplies .NET-specific generation and delegates shared artifact validation
+# and metadata writing to the base API Review Hub artifact template.
+parameters:
+  - name: requestMode
+    type: string
+  - name: operationId
+    type: string
+  - name: packageName
+    type: string
+  - name: ref
+    type: string
+  - name: kind
+    type: string
+  - name: outputDir
+    type: string
+  - name: workingDir
+    type: string
+
+steps:
+  - template: /eng/common/pipelines/templates/steps/create-apireview-hub-artifacts-base.yml
+    parameters:
+      requestMode: ${{ parameters.requestMode }}
+      operationId: ${{ parameters.operationId }}
+      packageName: ${{ parameters.packageName }}
+      ref: ${{ parameters.ref }}
+      kind: ${{ parameters.kind }}
+      outputDir: ${{ parameters.outputDir }}
+      workingDir: ${{ parameters.workingDir }}
+      sourceDir: $(ApiReviewSourceDir)
+      language: dotnet
+      repositoryFullName: $(ApiReviewRepositoryFullName)
+      generationSteps:
+        - pwsh: |
+            $ErrorActionPreference = 'Stop'
+
+            $sourceRepo = '$(ApiReviewSourceDir)'
+            $outputDir = '${{ parameters.outputDir }}'
+            $stateDir = '${{ parameters.workingDir }}/state'
+            $packageName = '${{ parameters.packageName }}'
+            $genApiVersion = '$(ApiReviewGenApiVersion)'
+            $genApiPath = Join-Path '$(NUGET_PACKAGES)' "microsoft.dotnet.genapi/$genApiVersion/tools/netcoreapp2.1/Microsoft.DotNet.GenAPI.dll"
+            Set-Location $sourceRepo
+
+            $packageMatches = @(Get-ChildItem -Path (Join-Path $sourceRepo 'sdk') -Directory -Recurse |
+              Where-Object { $_.Name -eq $packageName -and (Test-Path (Join-Path $_.FullName "src/$packageName.csproj")) })
+            if ($packageMatches.Count -eq 0) {
+              throw "Package '$packageName' was not found under sdk/."
+            }
+            if ($packageMatches.Count -ne 1) {
+              throw "Package '$packageName' matched multiple directories: $($packageMatches.FullName -join ', ')."
+            }
+            if (!(Test-Path -Path $genApiPath -PathType Leaf)) {
+              throw "Microsoft.DotNet.GenAPI was not installed at $genApiPath."
+            }
+
+            $packageDir = $packageMatches[0].FullName
+            $projectPath = Join-Path $packageDir "src/$packageName.csproj"
+            $packageRelativePath = [System.IO.Path]::GetRelativePath($sourceRepo, $packageDir).Replace('\', '/')
+            $serviceProject = Join-Path $sourceRepo 'eng/service.proj'
+
+            Write-Host "Generating ${{ parameters.kind }} API review artifact from ${{ parameters.ref }}"
+            & dotnet build `
+              /t:ExportApi `
+              /p:RunApiCompat=false `
+              /p:InheritDocEnabled=false `
+              /p:GeneratePackageOnBuild=false `
+              /p:Configuration=Release `
+              /p:IncludeSamples=false `
+              /p:IncludePerf=false `
+              /p:IncludeStress=false `
+              /p:IncludeTests=false `
+              "/p:Scope=$packageRelativePath" `
+              "/p:_GenAPIPath=$genApiPath" `
+              /restore `
+              $serviceProject
+            if ($LASTEXITCODE -ne 0) {
+              throw "Microsoft.DotNet.GenAPI failed for package '$packageName'."
+            }
+
+            $apiListings = @(Get-ChildItem -Path (Join-Path $packageDir 'api') -Filter "$packageName.*.cs" -File | Sort-Object Name)
+            if ($apiListings.Count -eq 0) {
+              throw "Microsoft.DotNet.GenAPI did not produce API listings for '$packageName'."
+            }
+
+            $markdown = [System.Collections.Generic.List[string]]::new()
+            $markdown.Add("# $packageName")
+            foreach ($listing in $apiListings) {
+              $markdown.Add('')
+              $markdown.Add("## $($listing.Name)")
+              $markdown.Add('')
+              $markdown.Add('```csharp')
+              $markdown.Add((Get-Content -Path $listing.FullName -Raw).TrimEnd())
+              $markdown.Add('```')
+            }
+
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            $apiMdPath = Join-Path $outputDir 'api.md'
+            [System.IO.File]::WriteAllText($apiMdPath, ($markdown -join "`n"), $utf8NoBom)
+            $apiMdSha256 = (Get-FileHash -Path $apiMdPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+            $versionOutput = & dotnet msbuild $projectPath /nologo -getProperty:_VersionInProject
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to determine the version of package '$packageName'."
+            }
+            $version = ($versionOutput | Where-Object { $_.Trim() } | Select-Object -Last 1).Trim()
+            $dotnetVersion = (& dotnet --version).Trim()
+
+            $metadata = @(
+              "apiMdSha256: $apiMdSha256"
+              "genApiVersion: $genApiVersion"
+              "dotnetVersion: $dotnetVersion"
+            ) -join "`n"
+            [System.IO.File]::WriteAllText((Join-Path $outputDir 'api.metadata.yml'), $metadata, $utf8NoBom)
+            [System.IO.File]::WriteAllText((Join-Path $stateDir 'package-relative-path.txt'), $packageRelativePath, $utf8NoBom)
+            [System.IO.File]::WriteAllText((Join-Path $stateDir 'version.txt'), $version, $utf8NoBom)
+          displayName: "Generate ${{ parameters.kind }} .NET API review bundle"
